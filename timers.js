@@ -64,7 +64,7 @@ window.SC = window.SC || {};
       if (alarmCycle % 3 === 0) {
         const names = r.map(t => t.name);
         const phrase = names.length === 1 ? names[0] + ' is done.' : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] + ' are done.';
-        setTimeout(() => { if (ringing().length) SC.tts.speak(phrase + ' Say stop timer.', { kind: 'alarm' }); }, 900);
+        setTimeout(() => { if (ringing().length) SC.tts.speak(phrase, { kind: 'alarm' }); }, 900);
       }
       alarmCycle++;
     };
