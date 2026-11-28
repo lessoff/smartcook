@@ -49,7 +49,7 @@
     if (s) out.push(s + (s === 1 ? ' second' : ' seconds'));
     return out.join(' ') || '0 seconds';
   }
-  const durAdj = sec => (sec % 60 === 0 && sec < 3600) ? (sec / 60) + '-minute' : spokenDur(sec);
+  const durAdj = sec => (sec % 60 === 0 && sec < 3600) ? (sec / 60) + '-minute' : sec < 60 ? sec + '-second' : spokenDur(sec);
   const servingsFor = r => ui.servings[r.id] || (D.progress && D.progress.id === r.id && D.progress.servings) || r.serves;
 
   function searchRecipes(q) {
@@ -200,7 +200,7 @@
     if (!t) {
       if (!T.list().length) return { ok: false, msg: 'No timers running' };
       openSheet('timers');
-      if (voice) TTS.speak('Which timer? For example, say stop ' + T.list()[0].name + ' timer.', { kind: 'info' });
+      if (voice) TTS.speak('Which timer should I stop? Say its name, for example the ' + T.list()[0].name + ' timer.', { kind: 'info' });
       return { msg: 'Which timer?' };
     }
     if (voice && !t.done) {      // cancelling a running timer by voice is confirmed first
@@ -255,7 +255,7 @@
       case 'no': if (ui.pending) { closeSheet(); if (voice) TTS.speak('OK.', { kind: 'info' }); return { msg: 'Cancelled' }; } return { ok: false, msg: 'Nothing to cancel' };
       case 'help':
         openSheet('help');
-        if (voice) TTS.speak(inCook ? 'You can say next, go back, repeat, set a timer for five minutes, or how long is left.' : 'You can say find pasta recipes, open a recipe by name, or start cooking.', { kind: 'info' });
+        if (voice) TTS.speak('Here are the commands you can use.', { kind: 'info' });
         return { msg: 'Showing what you can say' };
       case 'undo': return doUndo();
       case 'setTimer': return startTimer(c.seconds, c.label, voice);
@@ -375,7 +375,7 @@
       return;
     }
     feedback(heard, 'Not understood. Try “Next”, “Repeat” or “Help”', false);
-    if (!(TTS.state.speaking && TTS.state.kind === 'step')) TTS.speak('Sorry. Try next, repeat, or help.', { kind: 'info' });
+    if (!(TTS.state.speaking && TTS.state.kind === 'step')) TTS.speak('Sorry, I didn\'t catch that.', { kind: 'info' });
   }
   SC.handleUtterance = handleUtterance;   // exposed for testing and the "tap to try" help sheet
 
