@@ -121,8 +121,11 @@ window.SC = window.SC || {};
       if (!words.length) return false;
       const saidWords = said.replace(/[^a-z0-9 ]/g, ' ').split(/\s+/);
       const hits = words.filter(w => saidWords.includes(w)).length;
-      // short phrases must match completely; longer ones mostly
-      return words.length < 3 ? hits === words.length : hits / words.length >= 0.7;
+      // While a recipe step or the ingredients are being read, a short phrase that is fully contained in that text
+      // is our own voice. Short replies to prompts ("Stop timer", "Yes", "Next") must always get through.
+      const content = state.kind === 'step' || state.kind === 'ingredients';
+      if (words.length < 3) return content && hits === words.length;
+      return hits / words.length >= 0.7;
     }
   };
 
