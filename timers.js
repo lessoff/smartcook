@@ -43,16 +43,33 @@ window.SC = window.SC || {};
     return m + ':' + String(s).padStart(2, '0');
   }
 
+  const joinNames = names => names.length === 1 ? names[0] : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1];
+  let lastAnnounce = 0;
+
+  /* Overlapping alerts: however many timers finish, there is ONE alarm loop (no stacked sounds).
+     Every newly finished timer is announced by name straight away, together with any still ringing. */
   function tick() {
-    let fired = false;
+    const fired = [];
     list.forEach(t => {
-      if (!t.done && !t.paused && t.endAt <= now()) { t.done = true; t.doneAt = now(); fired = true; SC.emit('timer:done', t); }
+      if (!t.done && !t.paused && t.endAt <= now()) { t.done = true; t.doneAt = now(); fired.push(t); SC.emit('timer:done', t); }
     });
-    if (fired) { changed(); startAlarm(); }
+    if (fired.length) {
+      changed();
+      const older = ringing().filter(t => !fired.includes(t));
+      announce(joinNames(fired.map(t => t.name)) + (fired.length > 1 ? ' are done.' : ' is done.') +
+        (older.length ? ' ' + joinNames(older.map(t => t.name)) + (older.length > 1 ? ' are' : ' is') + ' still ringing.' : ''));
+      startAlarm();
+    }
     SC.emit('tick');
   }
 
-  function ringing() { return list.filter(t => t.done); }
+  function announce(phrase) {
+    lastAnnounce = now();
+    setTimeout(() => { if (ringing().length) SC.tts.speak(phrase, { kind: 'alarm' }); }, 700);
+  }
+
+  /* ringing timers, the one that finished first comes first */
+  function ringing() { return list.filter(t => t.done).sort((a, b) => (a.doneAt || 0) - (b.doneAt || 0)); }
 
   function startAlarm() {
     if (alarmTimer) return;
@@ -60,22 +77,25 @@ window.SC = window.SC || {};
     const ring = () => {
       const r = ringing();
       if (!r.length) { stopAlarm(); return; }
-      SC.audio.play('alarm');
-      if (alarmCycle % 3 === 0) {
-        const names = r.map(t => t.name);
-        const phrase = names.length === 1 ? names[0] + ' is done.' : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1] + ' are done.';
-        setTimeout(() => { if (ringing().length) SC.tts.speak(phrase, { kind: 'alarm' }); }, 900);
-      }
+      // unattended for 30 s or more: a more insistent pattern
+      SC.audio.play(now() - r[0].doneAt > 30000 ? 'alarmUrgent' : 'alarm');
+      // spoken reminder about every 12 s, never right after an announcement
+      if (alarmCycle > 0 && alarmCycle % 3 === 0 && now() - lastAnnounce > 9000)
+        announce(joinNames(r.map(t => t.name)) + (r.length > 1 ? ' are done.' : ' is done.'));
       alarmCycle++;
     };
     ring();
     alarmTimer = setInterval(ring, 4200);
   }
   function stopAlarm() { clearInterval(alarmTimer); alarmTimer = null; }
+  function afterRemoval() {
+    if (!ringing().length) { stopAlarm(); if (SC.tts.state.kind === 'alarm') SC.tts.stop(); }
+    changed();
+  }
 
   SC.timers = {
     list: () => list.slice(),
-    get, remaining, fmt, spoken, short, ringing,
+    get, remaining, fmt, spoken, short, ringing, joinNames,
     add(seconds, name, meta) {
       const t = { id: 't' + now().toString(36) + Math.random().toString(36).slice(2, 5), name: uniqueName(name),
         total: seconds * 1000, endAt: now() + seconds * 1000, paused: false, left: 0, done: false, meta: meta || null };
@@ -89,25 +109,29 @@ window.SC = window.SC || {};
       if (t.done) { t.done = false; t.endAt = now() + 60000; t.total = 60000; }
       else if (t.paused) { t.left += 60000; t.total += 60000; }
       else { t.endAt += 60000; t.total += 60000; }
-      changed(); if (!ringing().length) stopAlarm();
+      changed(); if (!ringing().length) { stopAlarm(); if (SC.tts.state.kind === 'alarm') SC.tts.stop(); }
     },
-    /* stop = remove the timer; can be undone for five seconds */
-    stop(id) {
-      const t = get(id); if (!t) return null;
-      list = list.filter(x => x.id !== id);
-      lastRemoved = Object.assign({}, t, { left: remaining(t) }); undoUntil = now() + 5000;
-      if (!ringing().length) { stopAlarm(); if (SC.tts.state.kind === 'alarm') SC.tts.stop(); }
-      changed();
+    /* stop = remove timers; the last stop (one timer or several) can be undone for five seconds */
+    stop(ids) {
+      ids = [].concat(ids);
+      const removed = ids.map(get).filter(Boolean);
+      if (!removed.length) return [];
+      list = list.filter(x => !ids.includes(x.id));
+      lastRemoved = removed.map(t => Object.assign({}, t, { left: remaining(t) })); undoUntil = now() + 5000;
+      afterRemoval();
       return lastRemoved;
     },
     canUndo() { return !!lastRemoved && now() < undoUntil; },
     undo() {
-      if (!SC.timers.canUndo()) return null;
-      const t = lastRemoved; lastRemoved = null;
-      if (t.done) { t.done = false; t.paused = false; t.endAt = now() + 60000; t.total = 60000; } // a silenced alarm comes back as 1 more minute
-      else if (!t.paused) t.endAt = now() + t.left;
-      list.push(t); changed();
-      return t;
+      if (!SC.timers.canUndo()) return [];
+      const back = lastRemoved; lastRemoved = null;
+      back.forEach(t => {
+        if (t.done) { t.done = false; t.paused = false; t.endAt = now() + 60000; t.total = 60000; } // a silenced alarm comes back as 1 more minute
+        else if (!t.paused) t.endAt = now() + t.left;
+        list.push(t);
+      });
+      changed();
+      return back;
     },
     /* the timer a voice command most likely refers to */
     find(name) {
