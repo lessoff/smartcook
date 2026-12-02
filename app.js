@@ -994,6 +994,6 @@
   ['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => SC.audio.unlock(), { once: true, capture: true }));
   window.addEventListener('hashchange', () => { ui.nav++; onRoute(); });
   if (!location.hash) history.replaceState(null, '', '#/');
+  SC.app = { ui, execute, go, toast, feedback, openSheet, closeSheet, ago, get cook() { return cook; } };  // before the first route, so every screen can use it
   onRoute();
-  SC.app = { ui, execute, go, toast, feedback, openSheet, closeSheet, ago, get cook() { return cook; } };
 })();
