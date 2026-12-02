@@ -16,7 +16,8 @@
   const ui = {
     route: { name: 'home' }, nav: 0, category: 'All', query: '', servings: {}, checked: {}, ovTab: 'ingredients',
     sheet: null, sheetOpts: {}, pending: null, fails: 0, lastFocus: null,
-    newTimer: { min: 5, name: '' }
+    newTimer: { min: 5, name: '' },
+    firstRoute: true, returnAt: Date.now(), hiddenAt: 0, resumeVia: 'banner'
   };
   let cook = null;  // { id, step, servings, startedAt, timersUsed, dismissed:{}, fromStep:{} }
 
@@ -73,6 +74,7 @@
       case 'recipe': return byId(p[1]) ? { name: 'recipe', id: p[1] } : { name: 'home' };
       case 'cook': return byId(p[1]) ? { name: 'cook', id: p[1], step: p[2] ? parseInt(p[2], 10) : null } : { name: 'home' };
       case 'done': return byId(p[1]) ? { name: 'done', id: p[1] } : { name: 'home' };
+      case 'test': return { name: 'test' };
       default: return { name: 'home' };
     }
   }
@@ -81,6 +83,7 @@
   function onRoute() {
     const prev = ui.route, next = parseHash();
     if (prev.name === 'cook' && next.name !== 'cook') leaveCook(next.name === 'done');
+    if (prev.name === 'test' && next.name !== 'test') SC.voiceTest.leave();
     if (prev.name !== next.name && prev.name === 'recipe') ui.ovTab = 'ingredients';
     ui.route = next;
     if (next.name === 'search') ui.query = next.q;
@@ -90,6 +93,9 @@
     else { V.stopHandsFree(); if (TTS.state.kind === 'step') TTS.stop(); }
     render();
     if (!(prev.name === 'cook' && next.name === 'cook')) window.scrollTo(0, 0);
+    if (prev.name === 'cook' && next.name !== 'cook') ui.returnAt = Date.now();
+    if (ui.firstRoute && next.name === 'home' && D.progress && byId(D.progress.id)) setTimeout(() => { if (ui.route.name === 'home' && !ui.sheet) openSheet('resume'); }, 350);
+    ui.firstRoute = false;
   }
 
   /* ============================== Cooking Mode state ============================== */
@@ -100,15 +106,38 @@
     let step = stepParam ? stepParam - 1 : (p ? p.step : 0);
     step = Math.max(0, Math.min(r.steps.length - 1, step));
     if (same) cook.step = step;
-    else cook = { id, step, servings: ui.servings[id] || (p && p.servings) || r.serves, startedAt: p ? p.startedAt : Date.now(), timersUsed: p ? p.timersUsed : 0, dismissed: {}, fromStep: {} };
+    else {
+      cook = { id, step, servings: ui.servings[id] || (p && p.servings) || r.serves, startedAt: p ? p.startedAt : Date.now(), timersUsed: p ? p.timersUsed : 0, dismissed: {}, fromStep: {} };
+      // resuming a recipe left earlier: remember how long the cook was away, and log how fast they got back
+      if (p && p.updatedAt && step === p.step && Date.now() - p.updatedAt > 3000) {
+        const awayMs = Date.now() - p.updatedAt;
+        cook.resumed = { awayMs, step };
+        logResume(awayMs, Date.now() - ui.returnAt, ui.firstRoute ? 'reopened page' : ui.resumeVia);
+      }
+      ui.resumeVia = 'banner';
+    }
     saveProgress();
     document.body.classList.add('cooking');
     wakeLock(true);
-    if (!same) setTimeout(() => { if (cook && ui.route.name === 'cook') readStep(); }, 500);
+    if (!same) setTimeout(() => {
+      if (!cook || ui.route.name !== 'cook') return;
+      if (cook.resumed) { feedback(null, 'Resumed at step ' + (cook.step + 1) + ' · you were away ' + ago(cook.resumed.awayMs)); readStep(false, 'Welcome back. '); }
+      else readStep();
+    }, 500);
+  }
+  function logResume(awayMs, resumeMs, via) {
+    D.resumeLog = (D.resumeLog || []).concat([{ at: Date.now(), awayMs, resumeMs, via }]).slice(-60);
+    store.save();
+  }
+  function ago(ms) {
+    const m = Math.round(ms / 60000);
+    if (ms < 60000) return Math.max(1, Math.round(ms / 1000)) + ' s';
+    if (m < 60) return m + ' min';
+    const h = Math.floor(m / 60); return h + ' h ' + (m % 60) + ' min';
   }
   function saveProgress() {
     if (!cook) return;
-    D.progress = { id: cook.id, step: cook.step, servings: cook.servings, startedAt: cook.startedAt, timersUsed: cook.timersUsed };
+    D.progress = { id: cook.id, step: cook.step, servings: cook.servings, startedAt: cook.startedAt, timersUsed: cook.timersUsed, updatedAt: Date.now() };
     store.save();
   }
   function leaveCook(completed) {
@@ -117,10 +146,10 @@
     document.body.classList.remove('cooking');
     cook = null;
   }
-  function readStep(explicit) {
+  function readStep(explicit, prefix) {
     if (!cook || (!set.autoRead && !explicit)) return;
     const r = byId(cook.id);
-    TTS.speak('Step ' + (cook.step + 1) + ' of ' + r.steps.length + '. ' + r.steps[cook.step].t, { kind: 'step' });
+    TTS.speak((prefix || '') + 'Step ' + (cook.step + 1) + ' of ' + r.steps.length + '. ' + r.steps[cook.step].t, { kind: 'step' });
   }
   function goStep(n) {
     const r = byId(cook.id);
@@ -148,7 +177,21 @@
       else if (!on && wl) { await wl.release(); wl = null; }
     } catch (e) { /* not supported or not allowed */ }
   }
-  document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible' && ui.route.name === 'cook') wakeLock(true); });
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'hidden') { ui.hiddenAt = Date.now(); if (cook) saveProgress(); return; }
+    const away = ui.hiddenAt ? Date.now() - ui.hiddenAt : 0;
+    ui.returnAt = Date.now();
+    if (ui.route.name !== 'cook' || !cook) return;
+    wakeLock(true);
+    if (set.handsFree) V.startHandsFree();
+    if (away > 20000) {            // back after a phone call, a message, another app…
+      cook.resumed = { awayMs: away, step: cook.step };
+      logResume(away, 0, 'returned to tab');
+      renderCook();
+      feedback(null, 'Welcome back · step ' + (cook.step + 1) + ' of ' + byId(cook.id).steps.length + ' · away ' + ago(away));
+      readStep(false, 'Welcome back. ');
+    }
+  });
 
   /* ============================== commands (shared by touch and voice) ============================== */
   const CMD = {
@@ -195,8 +238,23 @@
     TTS.speak(phrase, { kind: 'info' });
     return { msg: phrase };
   }
-  function stopTimer(name, voice) {
-    let t = name ? T.find(name) : (T.ringing()[0] || (T.list().length === 1 ? T.list()[0] : null));
+  /* Overlapping alerts: "Stop timer" silences the alarm that rang first and says which are still ringing;
+     "Stop all timers" silences every ringing alarm (or, with none ringing, cancels all after a confirmation). */
+  function stopTimer(name, voice, all) {
+    const ring = T.ringing();
+    if (all) {
+      if (ring.length) {
+        doStop(ring.map(t => t.id));
+        if (voice) TTS.speak('All alarms stopped.', { kind: 'info' });
+        return { msg: ring.length > 1 ? 'All ' + ring.length + ' alarms stopped' : ring[0].name + ' alarm stopped' };
+      }
+      const list = T.list();
+      if (!list.length) return { ok: false, msg: 'No timers running' };
+      openSheet('confirm', { title: 'Cancel all ' + list.length + ' timers?', text: T.joinNames(list.map(t => t.name)) + '. You can undo for 5 seconds.', yes: 'Cancel all', no: 'Keep them', danger: true, onYes: () => doStop(list.map(t => t.id)) });
+      if (voice) TTS.speak('Cancel all timers? Say yes or no.', { kind: 'info' });
+      return { msg: 'Confirm cancelling all timers' };
+    }
+    let t = name ? T.find(name) : (ring[0] || (T.list().length === 1 ? T.list()[0] : null));
     if (!t) {
       if (!T.list().length) return { ok: false, msg: 'No timers running' };
       openSheet('timers');
@@ -209,15 +267,28 @@
       TTS.speak('Cancel the ' + t.name + ' timer? Say yes or no.', { kind: 'info' });
       return { msg: 'Confirm cancelling ' + t.name };
     }
+    const wasDone = t.done;
     doStop(t.id);
-    return { msg: t.name + (t.done ? ' alarm stopped' : ' timer stopped') };
+    const still = T.ringing();
+    if (wasDone && still.length) {
+      const names = T.joinNames(still.map(x => x.name));
+      if (voice) TTS.speak(t.name + ' stopped. ' + names + (still.length > 1 ? ' are' : ' is') + ' still ringing.', { kind: 'info' });
+      return { msg: t.name + ' stopped · ' + names + ' still ringing. Say “Stop timer” again or “Stop all timers”' };
+    }
+    return { msg: t.name + (wasDone ? ' alarm stopped' : ' timer stopped') };
   }
-  function doStop(id) {
-    const t = T.stop(id); if (!t) return;
-    toast(I('timer', 18) + '<span>' + esc(t.name) + (t.done ? ' alarm stopped' : ' timer cancelled') + '</span>', { action: 'Undo', onAction: () => { const r = doUndo(); if (r.msg) feedback(null, r.msg); }, ms: 5000 });
+  function doStop(ids) {
+    const removed = T.stop(ids); if (!removed.length) return;
+    const names = T.joinNames(removed.map(t => esc(t.name)));
+    const alarms = removed.every(t => t.done);
+    toast(I('timer', 18) + '<span>' + names + (alarms ? (removed.length > 1 ? ' alarms stopped' : ' alarm stopped') : (removed.length > 1 ? ' timers cancelled' : ' timer cancelled')) + '</span>',
+      { action: 'Undo', onAction: () => { const r = doUndo(); if (r.msg) feedback(null, r.msg); }, ms: 5000 });
   }
   function doUndo() {
-    if (T.canUndo()) { const t = T.undo(); SC.audio.play('accept'); return { msg: t.name + ' timer restored' }; }
+    if (T.canUndo()) {
+      const back = T.undo(); SC.audio.play('accept');
+      return { msg: T.joinNames(back.map(t => t.name)) + (back.length > 1 ? ' timers restored' : ' timer restored') };
+    }
     return { ok: false, msg: 'Nothing to undo. Say “Go back” to return a step.' };
   }
   function readIngredients(r, servings) {
@@ -261,7 +332,7 @@
       case 'setTimer': return startTimer(c.seconds, c.label, voice);
       case 'acceptSuggestion': return acceptSuggestion(voice);
       case 'checkTimer': return checkTimer(c.name, voice);
-      case 'stopTimer': return stopTimer(c.name, voice);
+      case 'stopTimer': return stopTimer(c.name, voice, c.all);
       case 'pauseTimer': { const t = T.find(c.name); if (!t) return { ok: false, msg: 'No timers running' }; T.pause(t.id); return { msg: t.name + ' timer paused' }; }
       case 'resumeTimer': { const t = T.list().find(x => x.paused && (!c.name || x.name.toLowerCase().includes(c.name))); if (!t) return { ok: false, msg: 'No paused timer' }; T.resume(t.id); return { msg: t.name + ' timer resumed' }; }
       case 'addMinute': { const t = T.find(c.name); if (!t) return { ok: false, msg: 'No timers running' }; T.addMinute(t.id); if (voice) TTS.speak(t.name + ': one more minute.', { kind: 'info' }); return { msg: t.name + ' +1 minute' }; }
@@ -272,7 +343,7 @@
       case 'home':
         if (inCook) { askExit(voice); return { msg: 'Leave Cooking Mode?' }; }
         go('#/'); return { msg: 'Home' };
-      case 'continueCooking': if (D.progress) { go('#/cook/' + D.progress.id + '/' + (D.progress.step + 1)); return { msg: 'Continuing ' + byId(D.progress.id).title }; } return { ok: false, msg: 'No recipe in progress' };
+      case 'continueCooking': if (D.progress) { ui.resumeVia = voice ? 'voice' : 'banner'; go('#/cook/' + D.progress.id + '/' + (D.progress.step + 1)); return { msg: 'Continuing ' + byId(D.progress.id).title }; } return { ok: false, msg: 'No recipe in progress' };
       case 'goto': {
         if (!inCook) return notHere();
         const r = byId(cook.id), n = Math.min(c.n, r.steps.length);
@@ -379,13 +450,14 @@
   }
   SC.handleUtterance = handleUtterance;   // exposed for testing and the "tap to try" help sheet
 
-  SC.on('voice:final', e => handleUtterance(e.text, e.source, e.alts));
+  SC.on('voice:final', e => { if (ui.route.name === 'test') SC.voiceTest.onFinal(e); else handleUtterance(e.text, e.source, e.alts); });
   SC.on('voice:interim', t => {
     const sub = $('#vsub'); if (sub && t) sub.textContent = 'Hearing: “' + t + '”';
     const lp = $('#lp-sub'); if (lp && t) lp.textContent = '“' + t + '”';
+    const vt = $('#vt-heard'); if (vt && t) vt.textContent = 'Hearing “' + t + '”…';
   });
   SC.on('voice:state', refreshVoiceUI);
-  SC.on('voice:ptt-timeout', () => { if (ui.route.name !== 'cook') feedback(null, 'Didn’t hear anything – tap the mic and try again', false); });
+  SC.on('voice:ptt-timeout', () => { if (ui.route.name === 'test') { SC.voiceTest.onTimeout(); return; } if (ui.route.name !== 'cook') feedback(null, 'Didn’t hear anything – tap the mic and try again', false); });
   SC.on('voice:error', kind => {
     const msg = { unsupported: 'Voice input needs Chrome or Edge. Touch controls still work.', denied: 'Microphone is blocked. Allow it from the icon in the address bar.', network: 'Speech recognition needs an internet connection.' }[kind];
     if (msg) toast(I('micOff', 18) + '<span>' + msg + '</span>', { cls: 'bad', ms: 5000 });
@@ -427,7 +499,7 @@
     document.body.dataset.route = n;
     const tabs = ['home', 'search', 'saved', 'timers'].includes(n);
     tabbar.hidden = !tabs; if (tabs) renderTabbar();
-    ({ home: renderHome, search: renderSearch, saved: renderSaved, timers: renderTimersPage, recipe: renderRecipe, cook: renderCook, done: renderDone })[n]();
+    ({ home: renderHome, search: renderSearch, saved: renderSaved, timers: renderTimersPage, recipe: renderRecipe, cook: renderCook, done: renderDone, test: () => SC.voiceTest.render(view) })[n]();
     renderAlarm(); refreshVoiceUI();
   }
 
@@ -459,7 +531,7 @@
   function continueBanner() {
     const p = D.progress; const r = p && byId(p.id); if (!r) return '';
     return '<button class="continue" data-act="continue">' + SC.art(r, 'mini') +
-      '<span class="cont-body"><span class="eyebrow">Continue cooking</span><strong>' + esc(r.title) + '</strong><span class="meta">Step ' + (p.step + 1) + ' of ' + r.steps.length + '</span>' +
+      '<span class="cont-body"><span class="eyebrow">Continue cooking</span><strong>' + esc(r.title) + '</strong><span class="meta">Step ' + (p.step + 1) + ' of ' + r.steps.length + (p.updatedAt ? ' · ' + ago(Date.now() - p.updatedAt) + ' ago' : '') + '</span>' +
       '<span class="mini-progress"><i style="width:' + ((p.step + 1) / r.steps.length * 100) + '%"></i></span></span>' +
       '<span class="cont-play">' + I('play', 22) + '</span></button>';
   }
@@ -589,6 +661,13 @@
     if (s.paused) return '<button class="pill paused" data-act="resume">' + I('play', 16) + '<span>Reading paused</span><b>Resume</b></button>';
     return '';
   }
+  function recapBlock(r) {
+    if (!cook.resumed || cook.resumed.step !== cook.step) return '';
+    const prev = cook.step > 0 ? r.steps[cook.step - 1].t : null;
+    const t = prev ? (prev.length > 70 ? prev.slice(0, 68) + '…' : prev) : null;
+    return '<div class="recap">' + I('undo', 18) + '<span><b>Welcome back</b> · away ' + ago(cook.resumed.awayMs) +
+      (t ? '<br>Before this: step ' + cook.step + ' – ' + esc(t) : '<br>You are at the first step') + '</span></div>';
+  }
   function suggestionCard() {
     const s = currentStep(); if (!s) return '';
     const sec = SC.detectDuration(s.t);
@@ -633,7 +712,7 @@
       '<button class="icon-btn dark' + (set.autoRead ? ' on' : '') + '" data-act="autoread" aria-pressed="' + set.autoRead + '" aria-label="Read steps aloud automatically">' + I(set.autoRead ? 'volume' : 'volumeOff') + '</button></header>' +
       '<div class="segs" role="progressbar" aria-label="Recipe progress" aria-valuemin="1" aria-valuemax="' + total + '" aria-valuenow="' + (n + 1) + '">' +
       r.steps.map((_, i) => '<i class="' + (i < n ? 'past' : i === n ? 'now' : '') + '"></i>').join('') + '</div>' +
-      '<main class="cook-main"><p class="step-text" id="step-text" aria-live="polite">' + esc(s.t) + '</p>' +
+      '<main class="cook-main"><p class="step-text" id="step-text" aria-live="polite">' + esc(s.t) + '</p>' + recapBlock(r) +
       '<div id="reading" class="reading">' + readingPill() + '</div><div id="suggest">' + suggestionCard() + '</div></main>' +
       '<div class="cook-side">' +
       '<div id="heard" class="heard" aria-live="polite"></div>' +
@@ -673,10 +752,17 @@
 
   function renderAlarm() {
     const r = T.ringing();
-    if (!r.length) { alarmBar.hidden = true; alarmBar.innerHTML = ''; return; }
-    alarmBar.hidden = false;
-    alarmBar.innerHTML = '<span class="ab-ic">' + I('bell', 22) + '</span><strong>' + r.map(t => esc(t.name)).join(', ') + (r.length > 1 ? ' are' : ' is') + ' done!</strong>' +
-      '<span class="ab-say">Say “Stop timer”</span><button class="btn white sm" data-act="t-stop" data-id="' + r[0].id + '">Stop</button>';
+    if (!r.length) { alarmBar.hidden = true; alarmBar.innerHTML = ''; document.body.classList.remove('ringing'); return; }
+    alarmBar.hidden = false; document.body.classList.add('ringing');
+    const multi = r.length > 1;
+    alarmBar.innerHTML = '<span class="ab-ic">' + I('bell', 22) + '</span>' +
+      '<div class="ab-main"><strong>' + (multi ? r.length + ' timers are done' : esc(r[0].name) + ' is done!') + '</strong>' +
+      '<span class="ab-say">' + (multi ? 'Say “Stop timer” for the first, or “Stop all timers”' : 'Say “Stop timer”') + '</span></div>' +
+      '<div class="ab-btns">' + (multi
+        ? r.map(t => '<button class="btn white sm" data-act="t-stop" data-id="' + t.id + '" aria-label="Stop ' + esc(t.name) + '">' + I('x', 16) + esc(t.name) + '</button>').join('') +
+          '<button class="btn outline-white sm" data-act="t-stop-all">Stop all</button>'
+        : '<button class="btn white sm" data-act="t-stop" data-id="' + r[0].id + '">Stop</button>') + '</div>';
+    document.documentElement.style.setProperty('--ab-h', alarmBar.offsetHeight + 'px');
   }
   function refreshTimers() {
     const tl = $('#timer-list'); if (tl) tl.innerHTML = timerCards();
@@ -691,7 +777,7 @@
     if (mv) mv.innerHTML = V.status === 'listening' ? '<span class="vdot on"></span>Listening — say “Done” or “Go home”' : 'Tap the mic anywhere to use your voice';
     $$('.mic-btn').forEach(b => b.classList.toggle('live', V.status === 'ptt'));
     // tap-to-talk popup outside Cooking Mode
-    if (V.status === 'ptt' && ui.route.name !== 'cook') {
+    if (V.status === 'ptt' && ui.route.name !== 'cook' && ui.route.name !== 'test') {
       const ex = { home: 'Find pasta recipes', search: 'Show vegan recipes', saved: 'Open Greek salad', timers: 'Set a timer for 5 minutes', recipe: 'Start cooking', done: 'Go home' }[ui.route.name] || 'Help';
       listenPop.hidden = false;
       listenPop.innerHTML = '<span class="lp-mic">' + I('mic', 26) + '</span><span class="lp-text"><strong>Listening…</strong><span id="lp-sub">Try “' + ex + '”</span></span><button class="icon-btn" data-act="ptt-cancel" aria-label="Stop listening">' + I('x') + '</button>';
@@ -702,7 +788,8 @@
   function openSheet(name, opts) {
     opts = opts || {};
     if (!ui.sheet) ui.lastFocus = document.activeElement;
-    ui.sheet = name; ui.sheetOpts = opts; ui.pending = name === 'confirm' ? opts : null;
+    if (name === 'resume') opts.onYes = () => ACT['resume-continue']();
+    ui.sheet = name; ui.sheetOpts = opts; ui.pending = (name === 'confirm' || name === 'resume') ? opts : null;
     if (name === 'timers') {
       const s = currentStep();
       ui.newTimer.name = (s && s.label) || ui.newTimer.name || '';
@@ -729,7 +816,7 @@
       const groups = inCook
         ? [['Steps', ['Next step', 'Previous step', 'Repeat', 'Go to step 5', 'All steps']],
            ['Reading', ['Pause', 'Resume', 'Read ingredients']],
-           ['Timers', ['Start timer', 'Set a timer for 5 minutes', 'How long is left?', 'Add a minute', 'Stop timer']],
+           ['Timers', ['Start timer', 'Set a timer for 5 minutes', 'How long is left?', 'Add a minute', 'Stop timer', 'Stop all timers']],
            ['Other', ['Undo', 'Go home']]]
         : [['Finding recipes', ['Find pasta recipes', 'Show vegan recipes', 'Open Greek salad']],
            ['Recipe', ['Read ingredients', 'Start cooking', 'Save this recipe', 'Continue cooking']],
@@ -749,6 +836,17 @@
       return sheetHead('Ingredients', 'For ' + cook.servings + ' servings') +
         '<ul class="ings plain">' + r.ingredients.map(g => '<li><span class="qty">' + qty(g, f) + '</span><span class="nm">' + esc(g.n) + '</span></li>').join('') + '</ul>' +
         '<button class="btn ghost block" data-act="read-ings">' + I('volume', 18) + 'Read aloud</button>';
+    }
+    if (name === 'resume') {
+      const p = D.progress, r = byId(p.id), ts = T.list();
+      const timers = ts.length ? '<p class="resume-timers">' + I('timer', 18) + '<span>' + ts.map(t => '<b>' + esc(t.name) + '</b> ' + (t.done ? 'finished' : T.fmt(T.remaining(t)) + ' left')).join(' · ') + '</span></p>' : '';
+      return '<div class="sheet-grip"></div><div class="resume">' +
+        '<div class="resume-head">' + SC.art(r, 'mini') + '<div><p class="eyebrow">Welcome back</p><h2 id="sheet-title">' + esc(r.title) + '</h2>' +
+        '<p class="muted">Step ' + (p.step + 1) + ' of ' + r.steps.length + (p.updatedAt ? ' · you left ' + ago(Date.now() - p.updatedAt) + ' ago' : '') + '</p></div></div>' +
+        '<p class="resume-step">“' + esc(r.steps[p.step].t) + '”</p>' + timers +
+        '<button class="btn primary xl block" data-act="resume-continue">' + I('play', 22) + 'Continue at step ' + (p.step + 1) + '</button>' +
+        '<div class="confirm-btns"><button class="btn ghost" data-act="close-sheet">Not now</button><button class="btn ghost" data-act="resume-over">Start over</button></div>' +
+        '<div class="resume-voice"><button class="mic-btn" data-act="ptt" aria-label="Answer by voice">' + I('mic', 24) + '</button><span>Or tap the mic and say “Yes” or “Continue cooking”</span></div></div>';
     }
     if (name === 'confirm') {
       return '<div class="sheet-grip"></div><div class="confirm"><h2 id="sheet-title">' + esc(o.title) + '</h2><p>' + esc(o.text) + '</p>' +
@@ -770,6 +868,8 @@
         '<h3>Cooking Mode text size</h3>' +
         '<div class="stepper text-size"><button class="round" data-act="textsize" data-d="-0.1" aria-label="Smaller text">A−</button><output id="ts-out">' + Math.round(set.textScale * 100) + '%</output><button class="round" data-act="textsize" data-d="0.1" aria-label="Larger text">A+</button></div>' +
         '<h3>Keyboard shortcuts</h3><p class="small-print">→ / Space next · ← previous · R repeat · M microphone · T timers · ? help · Esc close</p>' +
+        '<h3>Testing</h3>' +
+        '<button class="btn ghost block" data-act="goto-test">' + I('ear', 18) + 'Kitchen voice test and results</button>' +
         '<button class="btn link danger-text" data-act="reset">Reset demo data</button>' +
         '<p class="small-print">SmartCook prototype · CS3483 Group 7 · voice input works in Chrome and Edge.</p></div>';
     }
@@ -783,6 +883,8 @@
     save: d => toggleSave(d.id),
     cat: d => { ui.category = d.cat; renderHome(); },
     continue: () => execute({ intent: 'continueCooking' }),
+    'resume-continue': () => { closeSheet(); ui.resumeVia = 'welcome prompt'; const p = D.progress; if (p) go('#/cook/' + p.id + '/' + (p.step + 1)); },
+    'resume-over': () => { const p = D.progress; closeSheet(); if (!p) return; D.progress = null; store.save(); go('#/cook/' + p.id + '/1'); },
     q: d => go('#/search?q=' + encodeURIComponent(d.q)),
     back: () => { if (ui.nav > 0) history.back(); else go('#/'); },
     home: () => go('#/'),
@@ -809,6 +911,7 @@
     't-resume': d => { T.resume(d.id); SC.audio.play('chime'); },
     't-add': d => { T.addMinute(d.id); SC.audio.play('accept'); },
     't-stop': d => doStop(d.id),
+    't-stop-all': () => { doStop(T.ringing().map(t => t.id)); SC.audio.play('chime'); },
     nt: d => { ui.newTimer.min = Math.max(1, Math.min(180, ui.newTimer.min + (+d.d))); rerenderForm(); },
     'nt-set': d => { ui.newTimer.min = +d.m; rerenderForm(); },
     'nt-start': () => {
@@ -841,6 +944,7 @@
       const o = $('#ts-out'); if (o) o.textContent = Math.round(set.textScale * 100) + '%';
       const c = $('.cook'); if (c) c.style.setProperty('--ts', set.textScale);
     },
+    'goto-test': () => { closeSheet(); go('#/test'); },
     'test-voice': () => TTS.speak('This is how SmartCook will read your recipe steps.', { kind: 'info' }),
     reset: () => { if (confirmReset()) store.reset(); }
   };
@@ -891,5 +995,5 @@
   window.addEventListener('hashchange', () => { ui.nav++; onRoute(); });
   if (!location.hash) history.replaceState(null, '', '#/');
   onRoute();
-  SC.app = { ui, execute, go, get cook() { return cook; } };
+  SC.app = { ui, execute, go, toast, feedback, openSheet, closeSheet, ago, get cook() { return cook; } };
 })();
