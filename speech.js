@@ -35,7 +35,7 @@ window.SC = window.SC || {};
   SC.audio = {
     unlock() { ac(); },
     play(name) {
-      if (name !== 'alarm' && !S().earcons) return;
+      if (!/^alarm/.test(name) && !S().earcons) return;
       switch (name) {
         case 'accept': tone(880, 0, 0.07); tone(1320, 0.07, 0.09); break;          // soft "click-click"
         case 'reject': tone(300, 0, 0.22, 'triangle', 0.2, 180); break;           // low falling tone
@@ -44,6 +44,7 @@ window.SC = window.SC || {};
         case 'chime': tone(660, 0, 0.18, 'sine', 0.12); break;
         case 'step': tone(990, 0, 0.06, 'sine', 0.08); break;
         case 'alarm': [0, 0.2, 0.4].forEach(t => tone(1046, t, 0.14, 'square', 0.12)); tone(1318, 0.62, 0.3, 'square', 0.12); break;
+        case 'alarmUrgent': [0, 0.14, 0.28, 0.42, 0.56, 0.7].forEach((t, i) => tone(i % 2 ? 1318 : 1175, t, 0.11, 'square', 0.16)); tone(1568, 0.9, 0.35, 'square', 0.16); break;
         case 'done': [523, 659, 784, 1046].forEach((f, i) => tone(f, i * 0.12, 0.25, 'triangle', 0.14)); break;
       }
     }
@@ -300,6 +301,9 @@ window.SC = window.SC || {};
     let s = SC.stripWake(raw).rest.replace(/[.,!?]/g, ' ').replace(/\s+/g, ' ').trim();
     if (!s) return null;
     s = wordsToDigits(s);
+    // frequent mishearings in noisy rooms
+    s = s.replace(/\b(necks|nex|nest|nexed)\b/g, 'next').replace(/\b(paws|pours|pores)\b/g, 'pause')
+      .replace(/\bgo bag\b/g, 'go back').replace(/\brepeats\b/g, 'repeat').replace(/\bstop the time\b/g, 'stop the timer');
     const has = re => re.test(s);
 
     // answers to a pending confirmation ("Leave Cooking Mode?")
@@ -317,7 +321,7 @@ window.SC = window.SC || {};
     const dur = durationIn(s);
     if (has(/\btimers?\b/) || (dur && has(/^(set|start|add|create|make|give me|countdown)\b/))) {
       if (has(/\b(how long|how much time|time left|left on|remaining|check)\b/)) return { intent: 'checkTimer', name: timerName(s) };
-      if (has(/\b(stop|cancel|dismiss|silence|turn off|delete|remove|clear)\b/)) return { intent: 'stopTimer', name: timerName(s) };
+      if (has(/\b(stop|cancel|dismiss|silence|turn off|delete|remove|clear)\b/)) return { intent: 'stopTimer', name: timerName(s), all: has(/\b(all|every|everything|both)\b/) };
       if (has(/\bpause\b/)) return { intent: 'pauseTimer', name: timerName(s) };
       if (has(/\b(resume|restart|unpause)\b/)) return { intent: 'resumeTimer', name: timerName(s) };
       if (has(/\b(show|open|see|view|list)\b/) && !dur) return { intent: 'showTimers' };
@@ -334,8 +338,9 @@ window.SC = window.SC || {};
     }
     if (has(/\b(how long|how much time|time left|time remaining)\b/)) return { intent: 'checkTimer', name: timerName(s) };
     if (has(/\b(add|plus|extend|one more|another|give it)\b.*\b1 minute\b|\b1 more minute\b/)) return { intent: 'addMinute', name: timerName(s) };
-    if (ctx.ringing && has(/^(stop|ok|okay|got it|silence|quiet|shut up|enough|thanks|thank you|stop it|turn it off|stop alarm|stop the alarm)\b/)) return { intent: 'stopTimer', name: timerName(s) };
-    if (has(/\balarm\b/) && has(/\b(stop|silence|turn off|dismiss)\b/)) return { intent: 'stopTimer', name: null };
+    if (has(/^(stop|silence|cancel|dismiss) (all|everything|both)\b/)) return { intent: 'stopTimer', name: null, all: true };
+    if (ctx.ringing && has(/^(stop|ok|okay|got it|silence|quiet|shut up|enough|thanks|thank you|stop it|turn it off|stop alarm|stop the alarm)\b/)) return { intent: 'stopTimer', name: timerName(s), all: has(/\b(all|everything|both)\b/) };
+    if (has(/\balarms?\b/) && has(/\b(stop|silence|turn off|dismiss)\b/)) return { intent: 'stopTimer', name: timerName(s), all: has(/\b(all|everything|both)\b/) };
 
     // ---- reading ----
     if (has(/^(pause|stop|stop reading|stop talking|be quiet|quiet|shush|silence|hold on|wait|pause reading)$/)) return { intent: 'pause' };
